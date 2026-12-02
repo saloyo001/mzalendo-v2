@@ -1,0 +1,256 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function verified() { return signedIn() && request.auth.token.email_verified == true; }
+    function accountOwner(uid) { return signedIn() && request.auth.uid == uid; }
+    function owner(uid) { return verified() && request.auth.uid == uid; }
+    function admin() { return signedIn() && request.auth.token.admin == true; }
+    function profileRole(uid) {
+      return get(/databases/$(database)/documents/profiles/$(uid)).data.role;
+    }
+    function profileRoleAfter(uid) {
+      return getAfter(/databases/$(database)/documents/profiles/$(uid)).data.role;
+    }
+    function isArtist(uid) { return owner(uid) && profileRole(uid) == 'artist'; }
+    function validCategory(value) {
+      return value in ['painting', 'photography', 'textiles', 'beadwork', 'sculpture', 'street-art', 'mixed-media'];
+    }
+    function validCategoryList(values) {
+      return values is list
+        && values.size() <= 7
+        && values.hasOnly(['painting', 'photography', 'textiles', 'beadwork', 'sculpture', 'street-art', 'mixed-media']);
+    }
+    function validArtwork(data, uid, allowArchived) {
+      return data.artistId == uid
+        && (data.status in ['draft', 'published'] || (allowArchived && data.status == 'archived'))
+        && validCategory(data.category)
+        && data.artistName is string
+        && data.artistName.size() > 0
+        && data.artistName.size() <= 80
+        && data.title is string
+        && data.title.size() > 0
+        && data.title.size() <= 100
+        && data.description is string
+        && data.description.size() > 0
+        && data.description.size() <= 2500
+        && data.story is string
+        && data.story.size() <= 2500
+        && data.medium is string
+        && data.medium.size() <= 120
+        && data.location is string
+        && data.location.size() <= 120
+        && data.imageUrl is string
+        && data.imageUrl.matches('https://firebasestorage\\.googleapis\\.com/.*')
+        && data.imagePath is string
+        && data.imagePath.matches('artwork-images/' + uid + '/.*')
+        && data.tags is list
+        && data.tags.size() <= 12;
+    }
+
+    match /profiles/{uid} {
+      // A newly registered user must be able to create/read their own profile before
+      // email verification, otherwise the verification screen cannot load.
+      allow read: if accountOwner(uid) || admin();
+      allow create: if accountOwner(uid)
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'accountStatus', 'createdAt', 'updatedAt'])
+        && request.resource.data.uid == uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 1
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.role in ['artist', 'customer']
+        && request.resource.data.accountStatus == 'active'
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+      allow update: if accountOwner(uid)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if admin();
+    }
+
+    match /artistProfiles/{uid} {
+      allow read: if owner(uid) || admin();
+      // Artist profile shell is created during signup while the email is still
+      // unverified. Editing and publishing remain blocked until verification.
+      allow create: if accountOwner(uid)
+        && profileRoleAfter(uid) == 'artist'
+        && request.resource.data.ownerId == uid
+        && request.resource.data.agreementAccepted == true
+        && request.resource.data.agreementVersion == '2026-10-30-v1'
+        && request.resource.data.agreementAcceptedAt is timestamp
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.verificationStatus == 'not_requested'
+        && request.resource.data.contactPreference == 'Mzalendo messages'
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.artistName is string
+        && request.resource.data.artistName.size() >= 1
+        && request.resource.data.artistName.size() <= 80
+        && request.resource.data.bio is string
+        && request.resource.data.bio.size() <= 1200
+        && request.resource.data.location is string
+        && request.resource.data.location.size() <= 120
+        && validCategoryList(request.resource.data.specialties)
+        && request.resource.data.isPublic is bool
+        && request.resource.data.keys().hasOnly(['ownerId', 'artistName', 'displayName', 'bio', 'location', 'specialties', 'contactPreference', 'isPublic', 'verificationStatus', 'agreementAccepted', 'agreementVersion', 'agreementAcceptedAt', 'createdAt', 'updatedAt']);
+      allow update: if isArtist(uid)
+        && resource.data.ownerId == uid
+        && request.resource.data.ownerId == uid
+        && request.resource.data.artistName is string
+        && request.resource.data.artistName.size() > 0
+        && request.resource.data.artistName.size() <= 80
+        && request.resource.data.bio is string
+        && request.resource.data.bio.size() <= 1200
+        && request.resource.data.location is string
+        && request.resource.data.location.size() <= 120
+        && validCategoryList(request.resource.data.specialties)
+        && request.resource.data.isPublic is bool
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['artistName', 'bio', 'location', 'specialties', 'isPublic', 'updatedAt']);
+      allow delete: if admin();
+    }
+
+    // Public artist cards are a separate, minimal projection. Never expose the
+    // private artist profile (agreement acceptance, private account context) to visitors.
+    match /publicArtists/{uid} {
+      allow read: if resource.data.isPublic == true || owner(uid) || admin();
+      allow create: if isArtist(uid)
+        && request.resource.data.isPublic == true
+        && request.resource.data.artistName is string
+        && request.resource.data.artistName.size() > 0
+        && request.resource.data.artistName.size() <= 80
+        && request.resource.data.bio is string
+        && request.resource.data.bio.size() <= 1200
+        && request.resource.data.location is string
+        && request.resource.data.location.size() <= 120
+        && validCategoryList(request.resource.data.specialties)
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.keys().hasOnly(['artistName', 'bio', 'location', 'specialties', 'isPublic', 'updatedAt']);
+      allow update: if isArtist(uid)
+        && request.resource.data.isPublic == true
+        && request.resource.data.artistName is string
+        && request.resource.data.artistName.size() > 0
+        && request.resource.data.artistName.size() <= 80
+        && request.resource.data.bio is string
+        && request.resource.data.bio.size() <= 1200
+        && request.resource.data.location is string
+        && request.resource.data.location.size() <= 120
+        && validCategoryList(request.resource.data.specialties)
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['artistName', 'bio', 'location', 'specialties', 'isPublic', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['artistName', 'bio', 'location', 'specialties', 'isPublic', 'updatedAt']);
+      allow delete: if isArtist(uid) || admin();
+    }
+
+    match /artworks/{artworkId} {
+      allow read: if (resource.data.status == 'published')
+        || (verified() && resource.data.artistId == request.auth.uid)
+        || admin();
+      allow create: if verified()
+        && profileRole(request.auth.uid) == 'artist'
+        && validArtwork(request.resource.data, request.auth.uid, false)
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.keys().hasOnly(['artistId', 'artistName', 'title', 'description', 'story', 'category', 'medium', 'location', 'tags', 'imageUrl', 'imagePath', 'status', 'createdAt', 'updatedAt']);
+      allow update: if verified()
+        && resource.data.artistId == request.auth.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt is timestamp
+        && validArtwork(request.resource.data, request.auth.uid, true)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['artistName', 'title', 'description', 'story', 'category', 'medium', 'location', 'tags', 'imageUrl', 'imagePath', 'status', 'updatedAt']);
+      allow delete: if (verified() && resource.data.artistId == request.auth.uid) || admin();
+    }
+
+    match /userLikes/{uid}/artworks/{artworkId} {
+      allow read: if owner(uid);
+      allow create: if owner(uid)
+        && exists(/databases/$(database)/documents/artworks/$(artworkId))
+        && get(/databases/$(database)/documents/artworks/$(artworkId)).data.status == 'published'
+        && request.resource.data.userId == uid
+        && request.resource.data.artworkId == artworkId
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.keys().hasOnly(['userId', 'artworkId', 'createdAt']);
+      allow delete: if owner(uid);
+      allow update: if false;
+    }
+
+    match /userPreferences/{uid} {
+      allow read: if owner(uid);
+      allow create: if accountOwner(uid)
+        && request.resource.data.keys().hasOnly(['categories', 'themes', 'mediums', 'updatedAt'])
+        && request.resource.data.categories is list
+        && validCategoryList(request.resource.data.categories)
+        && request.resource.data.themes is list
+        && request.resource.data.themes.size() <= 20
+        && request.resource.data.mediums is list
+        && request.resource.data.mediums.size() <= 20
+        && request.resource.data.updatedAt is timestamp;
+      allow update: if owner(uid)
+        && request.resource.data.keys().hasOnly(['categories', 'themes', 'mediums', 'updatedAt'])
+        && request.resource.data.categories is list
+        && validCategoryList(request.resource.data.categories)
+        && request.resource.data.themes is list
+        && request.resource.data.themes.size() <= 20
+        && request.resource.data.mediums is list
+        && request.resource.data.mediums.size() <= 20
+        && request.resource.data.updatedAt is timestamp;
+      allow delete: if owner(uid);
+    }
+
+    match /artistFollows/{uid}/artists/{artistId} {
+      allow read: if owner(uid);
+      allow create: if owner(uid)
+        && exists(/databases/$(database)/documents/publicArtists/$(artistId))
+        && get(/databases/$(database)/documents/publicArtists/$(artistId)).data.isPublic == true
+        && request.resource.data.userId == uid
+        && request.resource.data.artistId == artistId
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.keys().hasOnly(['userId', 'artistId', 'createdAt']);
+      allow delete: if owner(uid);
+      allow update: if false;
+    }
+
+    match /artworkEnquiries/{enquiryId} {
+      allow create: if verified()
+        && request.resource.data.senderId == request.auth.uid
+        && request.resource.data.senderEmail == request.auth.token.email
+        && request.resource.data.senderName == get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.displayName
+        && request.resource.data.artistId is string
+        && request.resource.data.artworkId is string
+        && get(/databases/$(database)/documents/artworks/$(request.resource.data.artworkId)).data.artistId == request.resource.data.artistId
+        && get(/databases/$(database)/documents/artworks/$(request.resource.data.artworkId)).data.status == 'published'
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 8
+        && request.resource.data.message.size() <= 2000
+        && request.resource.data.senderName is string
+        && request.resource.data.senderName.size() <= 80
+        && request.resource.data.artworkTitle is string
+        && request.resource.data.artworkTitle.size() <= 100
+        && request.resource.data.status == 'new'
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.keys().hasOnly(['senderId', 'senderName', 'senderEmail', 'artistId', 'artworkId', 'artworkTitle', 'message', 'status', 'createdAt']);
+      allow read: if admin() || (verified() && (resource.data.senderId == request.auth.uid || resource.data.artistId == request.auth.uid));
+      allow update: if verified()
+        && resource.data.artistId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.status in ['new', 'read', 'closed']
+        && request.resource.data.updatedAt is timestamp;
+      allow delete: if admin();
+    }
+
+    // Translation usage is written only by Cloud Functions using the Admin SDK.
+    match /translationUsage/{uid} { allow read, write: if false; }
+
+    // Everything not explicitly allowed above is denied.
+    match /{document=**} { allow read, write: if false; }
+  }
+}

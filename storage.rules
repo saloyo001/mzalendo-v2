@@ -1,0 +1,41 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isArtist(uid) {
+      return signedIn()
+        && request.auth.uid == uid
+        && firestore.get(/databases/(default)/documents/profiles/$(uid)).data.role == 'artist';
+    }
+
+    function safeImageUpload() {
+      return request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+    }
+
+    match /artwork-images/{artistId}/{artworkId}/{fileName} {
+      // Published artwork is public. Draft artwork images remain private to the artist.
+      allow read: if isArtist(artistId)
+        || (firestore.get(/databases/(default)/documents/artworks/$(artworkId)).data.status == 'published'
+          && firestore.get(/databases/(default)/documents/artworks/$(artworkId)).data.artistId == artistId
+          && firestore.get(/databases/(default)/documents/artworks/$(artworkId)).data.imagePath == 'artwork-images/' + artistId + '/' + artworkId + '/' + fileName);
+      allow create, update: if isArtist(artistId) && safeImageUpload();
+      allow delete: if isArtist(artistId);
+    }
+
+    match /artist-avatars/{artistId}/{fileName} {
+      allow read: if firestore.get(/databases/(default)/documents/artistProfiles/$(artistId)).data.isPublic == true
+        || isArtist(artistId);
+      allow create, update: if isArtist(artistId) && safeImageUpload();
+      allow delete: if isArtist(artistId);
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
